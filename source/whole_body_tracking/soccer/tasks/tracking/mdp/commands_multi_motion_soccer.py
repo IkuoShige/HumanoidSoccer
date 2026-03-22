@@ -30,6 +30,25 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
 
+def _normalize_kick_leg_label(value: str | None) -> str | None:
+    if value is None:
+        return None
+    label = str(value).strip().lower()
+    if label in {"left", "right"}:
+        return label
+    return None
+
+
+def _infer_kick_leg_from_motion_name(motion_name: str) -> str | None:
+    normalized = motion_name.strip().lower().replace("-", "_")
+    tokens = [token for token in normalized.split("_") if token]
+    if "left" in tokens or normalized.endswith("left"):
+        return "left"
+    if "right" in tokens or normalized.endswith("right"):
+        return "right"
+    return None
+
+
 class MultiMotionLoader:
     def __init__(self, motion_files: list[str], body_indexes: Sequence[int], device: str = "cpu"):
         assert len(motion_files) > 0, "motion_files must not be empty"
@@ -79,11 +98,9 @@ class MultiMotionLoader:
             if "kick_leg" in data.files:
                 raw_label = data["kick_leg"]
                 try:
-                    label_str = str(raw_label.item()).strip().lower()
+                    label_value = _normalize_kick_leg_label(raw_label.item())
                 except Exception:
-                    label_str = str(raw_label).strip().lower()
-                if label_str in {"left", "right"}:
-                    label_value = label_str
+                    label_value = _normalize_kick_leg_label(raw_label)
             kick_leg_labels.append(label_value)
 
             max_T = max(max_T, jp.shape[0])
@@ -168,10 +185,19 @@ class MotionCommand(CommandTerm):
             term_name = getattr(cfg, "name", None)
         if term_name is None:
             term_name = "motion"
-            self._state_prefix = f"_{term_name}"
-            self.kick_contact_tracker = KickContactTracker(env, self._state_prefix)
+        self._state_prefix = f"_{term_name}"
+        self.kick_contact_tracker = KickContactTracker(env, self._state_prefix)
 
         self.robot_anchor_body_index = self.robot.body_names.index(self.cfg.anchor_body_name)
+        reference_body_name = self.cfg.reference_body_name
+        if reference_body_name is None:
+            reference_body_name = "pelvis" if "pelvis" in self.robot.body_names else self.cfg.anchor_body_name
+        if reference_body_name not in self.robot.body_names:
+            raise ValueError(
+                f"reference_body_name '{reference_body_name}' not found in robot body names for asset '{cfg.asset_name}'."
+            )
+        self.robot_reference_body_name = reference_body_name
+        self.robot_reference_body_index = self.robot.body_names.index(reference_body_name)
         self.motion_anchor_body_index = self.cfg.body_names.index(self.cfg.anchor_body_name)
         self.body_indexes = torch.tensor(
             self.robot.find_bodies(self.cfg.body_names, preserve_order=True)[0], dtype=torch.long, device=self.device
@@ -181,10 +207,31 @@ class MotionCommand(CommandTerm):
         kick_leg_to_id = {"left": 0, "right": 1}
         self._kick_leg_id_to_name = {v: k for k, v in kick_leg_to_id.items()}
         self._kick_leg_id_to_name[-1] = "unknown"
+        self._soccer_ball_placement_mode = str(self.cfg.soccer_ball_placement_mode).strip().lower()
+        if self._soccer_ball_placement_mode not in {"anchor_trajectory", "kick_foot"}:
+            raise ValueError(
+                f"Unsupported soccer_ball_placement_mode '{self.cfg.soccer_ball_placement_mode}'."
+            )
+        self._use_uniform_sampling = bool(getattr(self.cfg, "use_uniform_sampling", False))
+        self._kick_foot_motion_indices = torch.full((len(kick_leg_to_id),), -1, dtype=torch.long, device=self.device)
+        foot_body_names = self.cfg.kick_foot_body_names or {}
+        for leg_name, leg_id in kick_leg_to_id.items():
+            foot_body_name = foot_body_names.get(leg_name)
+            if foot_body_name is None:
+                continue
+            if foot_body_name not in self.cfg.body_names:
+                raise ValueError(
+                    f"kick_foot_body_names['{leg_name}']='{foot_body_name}' is not present in body_names."
+                )
+            self._kick_foot_motion_indices[leg_id] = self.cfg.body_names.index(foot_body_name)
         self.motion_kick_leg = torch.full((self.motion.num_files,), -1, dtype=torch.int8, device=self.device)
         self.motion_kick_leg_names = []
         for idx, label in enumerate(self.motion.kick_leg_labels):
-            normalized = label.lower() if isinstance(label, str) else None
+            normalized = _normalize_kick_leg_label(label)
+            if normalized is None:
+                normalized = _infer_kick_leg_from_motion_name(self.motion.motion_name[idx])
+            if normalized is None:
+                normalized = _normalize_kick_leg_label(self.cfg.default_kick_leg)
             if normalized in kick_leg_to_id:
                 self.motion_kick_leg[idx] = kick_leg_to_id[normalized]
                 self.motion_kick_leg_names.append(normalized)
@@ -250,6 +297,9 @@ class MotionCommand(CommandTerm):
         self.destination_center = torch.tensor([0.0, -5.0, self.destination_height], device=self.device)  # Rectangle center (x, y, z).
         self.destination_length = 1.0  # Rectangle length (x-axis).
         self.destination_width = 0.5  # Rectangle width (y-axis).
+        self._mirror_destination_lateral_with_kick_leg = bool(
+            getattr(cfg, "mirror_destination_lateral_with_kick_leg", False)
+        )
         
         self.curve_radius_offset = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self._radius_offset_min = None
@@ -265,6 +315,10 @@ class MotionCommand(CommandTerm):
             self._radius_offset_max = value
         self._target_arc_angle = float(curve_cfg.get("arc_angle", math.pi / 18.0))
         self._target_height = float(curve_cfg.get("height", 0.11))
+        self._soccer_ball_nominal_forward_offset = float(getattr(cfg, "soccer_ball_nominal_forward_offset", 0.0))
+        self._soccer_ball_nominal_lateral_offset = float(getattr(cfg, "soccer_ball_nominal_lateral_offset", 0.0))
+        self._unit_forward = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float32, device=self.device)
+        self._unit_left = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=self.device)
         marker_cfg = cfg.target_point_marker_cfg
         self.target_point_marker = VisualizationMarkers(marker_cfg) if marker_cfg is not None else None
         dest_marker_cfg = getattr(cfg, "target_destination_marker_cfg", None)
@@ -353,14 +407,26 @@ class MotionCommand(CommandTerm):
         return self.robot.data.body_quat_w[:, self.robot_anchor_body_index]
 
     @property
+    def robot_reference_pos_w(self) -> torch.Tensor:
+        return self.robot.data.body_pos_w[:, self.robot_reference_body_index]
+
+    @property
+    def robot_reference_quat_w(self) -> torch.Tensor:
+        return self.robot.data.body_quat_w[:, self.robot_reference_body_index]
+
+    @property
     def robot_pelvis_pos_w(self) -> torch.Tensor:
-        pelvis_index = self.robot.body_names.index("pelvis")
-        return self.robot.data.body_pos_w[:, pelvis_index]
+        if "pelvis" in self.robot.body_names:
+            pelvis_index = self.robot.body_names.index("pelvis")
+            return self.robot.data.body_pos_w[:, pelvis_index]
+        return self.robot_reference_pos_w
     
     @property
     def robot_pelvis_quat_w(self) -> torch.Tensor:
-        pelvis_index = self.robot.body_names.index("pelvis")
-        return self.robot.data.body_quat_w[:, pelvis_index]
+        if "pelvis" in self.robot.body_names:
+            pelvis_index = self.robot.body_names.index("pelvis")
+            return self.robot.data.body_quat_w[:, pelvis_index]
+        return self.robot_reference_quat_w
 
     @property
     def robot_anchor_lin_vel_w(self) -> torch.Tensor:
@@ -542,35 +608,94 @@ class MotionCommand(CommandTerm):
         for env_id in ids:
             motion_idx = int(self.motion_idx[env_id].item())
             motion_len = max(1, int(self.motion_length[env_id].item()))
-
-            first_anchor = self.motion.get_first_frame_anchor_pos(motion_idx, self.motion_anchor_body_index,)
-            last_anchor = self.motion.get_last_frame_anchor_pos(motion_idx, self.motion_anchor_body_index, motion_len,)
-
-            radius_vec = last_anchor[:2] - first_anchor[:2]
-            radius_sq = torch.dot(radius_vec, radius_vec)
-            target_xy = last_anchor[:2]
-
-            radius = torch.sqrt(radius_sq) if float(radius_sq) > 1e-12 else torch.tensor(0.0, device=self.device)
-            if float(radius_sq) > 1e-12:
-                base_direction = radius_vec / radius
-            else:
-                base_direction = torch.tensor([1.0, 0.0], device=self.device)
-
-            if arc_limit > 0.0 and float(radius_sq) > 1e-12:
-                base_angle = torch.atan2(radius_vec[1], radius_vec[0])
-                angle_offset = sample_uniform(-arc_limit, arc_limit, (1,), device=self.device).squeeze(0)
-                new_angle = base_angle + angle_offset
-                direction = torch.stack((torch.cos(new_angle), torch.sin(new_angle)))
-            else:
-                direction = base_direction
-
-            radius = torch.clamp(radius + self.curve_radius_offset[env_id], min=0.0)
-            target_xy = first_anchor[:2] + radius * direction
-
-            ball_pos = self.soccer_ball_pos.new_empty(3)
-            ball_pos[:2] = target_xy
-            ball_pos[2] = base_height
+            ball_pos = self._compute_soccer_ball_position(env_id, motion_idx, motion_len, arc_limit, base_height)
             self.soccer_ball_pos[env_id] = ball_pos
+
+    def _compute_soccer_ball_position(
+        self, env_id: torch.Tensor, motion_idx: int, motion_len: int, arc_limit: float, base_height: float
+    ) -> torch.Tensor:
+        if self._soccer_ball_placement_mode == "kick_foot":
+            kick_foot_pos = self._compute_kick_foot_ball_position(env_id, motion_idx, arc_limit, base_height)
+            if kick_foot_pos is not None:
+                return kick_foot_pos
+
+        return self._compute_anchor_trajectory_ball_position(env_id, motion_idx, motion_len, arc_limit, base_height)
+
+    def _compute_anchor_trajectory_ball_position(
+        self, env_id: torch.Tensor, motion_idx: int, motion_len: int, arc_limit: float, base_height: float
+    ) -> torch.Tensor:
+        first_anchor = self.motion.get_first_frame_anchor_pos(motion_idx, self.motion_anchor_body_index)
+        last_anchor = self.motion.get_last_frame_anchor_pos(motion_idx, self.motion_anchor_body_index, motion_len)
+
+        radius_vec = last_anchor[:2] - first_anchor[:2]
+        radius_sq = torch.dot(radius_vec, radius_vec)
+        radius = torch.sqrt(radius_sq) if float(radius_sq) > 1e-12 else torch.tensor(0.0, device=self.device)
+        if float(radius_sq) > 1e-12:
+            base_direction = radius_vec / radius
+        else:
+            base_direction = torch.tensor([1.0, 0.0], device=self.device)
+
+        if arc_limit > 0.0 and float(radius_sq) > 1e-12:
+            base_angle = torch.atan2(radius_vec[1], radius_vec[0])
+            angle_offset = sample_uniform(-arc_limit, arc_limit, (1,), device=self.device).squeeze(0)
+            new_angle = base_angle + angle_offset
+            direction = torch.stack((torch.cos(new_angle), torch.sin(new_angle)))
+        else:
+            direction = base_direction
+
+        radius = torch.clamp(radius + self.curve_radius_offset[env_id], min=0.0)
+        ball_pos = self.soccer_ball_pos.new_empty(3)
+        ball_pos[:2] = first_anchor[:2] + radius * direction
+        ball_pos[2] = base_height
+        return ball_pos
+
+    def _compute_kick_foot_ball_position(
+        self, env_id: torch.Tensor, motion_idx: int, arc_limit: float, base_height: float
+    ) -> torch.Tensor | None:
+        kick_leg_id = int(self.motion_kick_leg[motion_idx].item())
+        if kick_leg_id < 0 or kick_leg_id >= self._kick_foot_motion_indices.numel():
+            return None
+
+        foot_body_idx = int(self._kick_foot_motion_indices[kick_leg_id].item())
+        if foot_body_idx < 0:
+            return None
+
+        foot_pos = self.motion.body_pos_w[motion_idx, 0, foot_body_idx]
+        anchor_quat = self.motion.get_first_frame_anchor_quat(motion_idx, self.motion_anchor_body_index)
+        heading_quat = yaw_quat(anchor_quat.unsqueeze(0))[0]
+
+        forward_vec = quat_apply(heading_quat.unsqueeze(0), self._unit_forward.unsqueeze(0))[0, :2]
+        lateral_vec = quat_apply(heading_quat.unsqueeze(0), self._unit_left.unsqueeze(0))[0, :2]
+
+        forward_norm = torch.norm(forward_vec)
+        if float(forward_norm) > 1e-12:
+            forward_vec = forward_vec / forward_norm
+        else:
+            forward_vec = torch.tensor([1.0, 0.0], dtype=torch.float32, device=self.device)
+
+        lateral_norm = torch.norm(lateral_vec)
+        if float(lateral_norm) > 1e-12:
+            lateral_vec = lateral_vec / lateral_norm
+        else:
+            lateral_vec = torch.tensor([0.0, 1.0], dtype=torch.float32, device=self.device)
+
+        direction = forward_vec
+        if arc_limit > 0.0:
+            base_angle = torch.atan2(forward_vec[1], forward_vec[0])
+            angle_offset = sample_uniform(-arc_limit, arc_limit, (1,), device=self.device).squeeze(0)
+            new_angle = base_angle + angle_offset
+            direction = torch.stack((torch.cos(new_angle), torch.sin(new_angle)))
+
+        forward_offset = torch.clamp(
+            self._soccer_ball_nominal_forward_offset + self.curve_radius_offset[env_id], min=0.0
+        )
+        lateral_sign = -1.0 if kick_leg_id == 0 else 1.0
+        lateral_offset = lateral_sign * self._soccer_ball_nominal_lateral_offset
+
+        ball_pos = self.soccer_ball_pos.new_empty(3)
+        ball_pos[:2] = foot_pos[:2] + forward_offset * direction + lateral_offset * lateral_vec
+        ball_pos[2] = base_height
+        return ball_pos
 
     def _update_target_points(self, env_ids: Sequence[int] | torch.Tensor):
         ids = self._to_env_id_tensor(env_ids)
@@ -622,6 +747,14 @@ class MotionCommand(CommandTerm):
         rand_x = (torch.rand(ids.numel(), device=self.device) - 0.5) * self.destination_length
         rand_y = (torch.rand(ids.numel(), device=self.device) - 0.5) * self.destination_width
         destination = self.destination_center.expand(ids.numel(), -1) + torch.stack([rand_x, rand_y, torch.zeros_like(rand_x)], dim=1)
+        if self._mirror_destination_lateral_with_kick_leg:
+            lateral_mag = abs(float(self.destination_center[1].item()))
+            default_sign = -1.0 if float(self.destination_center[1].item()) < 0.0 else 1.0
+            leg_sign = torch.full((ids.numel(),), default_sign, dtype=torch.float32, device=self.device)
+            kick_leg = self.kick_leg[ids]
+            leg_sign = torch.where(kick_leg == 0, torch.ones_like(leg_sign), leg_sign)
+            leg_sign = torch.where(kick_leg == 1, -torch.ones_like(leg_sign), leg_sign)
+            destination[:, 1] = leg_sign * lateral_mag + rand_y
         self.target_destination_pos[ids] = destination
 
         if self.target_destination_marker is not None:
@@ -677,8 +810,10 @@ class MotionCommand(CommandTerm):
             return
 
         self._sample_soccer_offset(env_ids)
-        self._adaptive_sampling(env_ids) 
-        # self._uniform_sampling(env_ids)
+        if self._use_uniform_sampling:
+            self._uniform_sampling(env_ids)
+        else:
+            self._adaptive_sampling(env_ids)
         self._compute_soccer_ball_positions(env_ids)
         self._update_soccer_ball(env_ids)
         self._update_target_points(env_ids)
@@ -832,6 +967,8 @@ class MotionCommandCfg(CommandTermCfg):
 
     anchor_body_name: str = MISSING
     body_names: list[str] = MISSING
+    reference_body_name: str | None = None
+    default_kick_leg: str | None = None
 
     pose_range: dict[str, tuple[float, float]] = {}
     velocity_range: dict[str, tuple[float, float]] = {}
@@ -842,6 +979,7 @@ class MotionCommandCfg(CommandTermCfg):
     adaptive_lambda: float = 0.1
     adaptive_uniform_ratio: float = 0.1
     adaptive_alpha: float = 0.4
+    use_uniform_sampling: bool = False
 
     anchor_visualizer_cfg: VisualizationMarkersCfg = FRAME_MARKER_CFG.replace(prim_path="/Visuals/Command/pose")
     anchor_visualizer_cfg.markers["frame"].scale = (0.2, 0.2, 0.2)
@@ -854,10 +992,15 @@ class MotionCommandCfg(CommandTermCfg):
     target_destination_marker_cfg: VisualizationMarkersCfg | None = None
     # Offset configuration for arc distribution and destination height.
     curve_offset_range: dict[str, float | tuple[float, float]] | None = None
+    soccer_ball_placement_mode: str = "anchor_trajectory"
+    kick_foot_body_names: dict[str, str] | None = None
+    soccer_ball_nominal_forward_offset: float = 0.0
+    soccer_ball_nominal_lateral_offset: float = 0.0
     
     # Initial soccer-ball velocity configuration.
     enable_soccer_ball_init_vel: bool = False
     soccer_ball_init_lin_vel_range: dict[str, tuple[float, float]] | None = None
+    mirror_destination_lateral_with_kick_leg: bool = False
     
     # Blind-zone config: ball is invisible when robot-ball (x, y) distance is outside [min, max].
     blind_distance_min_range: tuple[float, float] = (0.3, 0.5)  # Minimum distance sampling range.

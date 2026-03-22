@@ -35,6 +35,8 @@ parser.add_argument(
 parser.add_argument("--output_name", type=str, required=False, help="The name of the motion npz file. If omitted, will use the input filename without extension.")
 parser.add_argument("--output_dir", type=str, default="./motions", help="Directory to store generated npz files.")
 parser.add_argument("--output_fps", type=int, default=50, help="The fps of the output motion.")
+parser.add_argument("--robot", type=str, choices=["g1", "k1"], default="g1", help="Robot preset used for replay and joint ordering.")
+parser.add_argument("--kick_leg", type=str, choices=["left", "right"], default=None, help="Optional kick-leg label to store in the output npz.")
 
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
@@ -60,7 +62,46 @@ from isaaclab.utils.math import axis_angle_from_quat, quat_conjugate, quat_mul, 
 ##
 # Pre-defined configs
 ##
-from soccer.robots.g1 import G1_CYLINDER_CFG
+
+G1_JOINT_NAMES = [
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_pitch_joint",
+    "left_ankle_roll_joint",
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_pitch_joint",
+    "right_ankle_roll_joint",
+    "waist_yaw_joint",
+    "waist_roll_joint",
+    "waist_pitch_joint",
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint",
+    "left_elbow_joint",
+    "left_wrist_roll_joint",
+    "left_wrist_pitch_joint",
+    "left_wrist_yaw_joint",
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",
+    "right_elbow_joint",
+    "right_wrist_roll_joint",
+    "right_wrist_pitch_joint",
+    "right_wrist_yaw_joint",
+]
+
+if args_cli.robot == "k1":
+    from booster_assets.motions import K1_JOINT_NAMES as JOINT_NAMES
+    from soccer.robots.k1 import BOOSTER_K1_CFG as ROBOT_CFG
+else:
+    from soccer.robots.g1 import G1_CYLINDER_CFG as ROBOT_CFG
+
+    JOINT_NAMES = G1_JOINT_NAMES
 
 
 @configclass
@@ -80,7 +121,7 @@ class ReplayMotionsSceneCfg(InteractiveSceneCfg):
     )
 
     # articulation
-    robot: ArticulationCfg = G1_CYLINDER_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    robot: ArticulationCfg = ROBOT_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
 
 
 class MotionLoader:
@@ -252,6 +293,8 @@ def run_simulator(sim: sim_utils.SimulationContext,
         "body_lin_vel_w": [],
         "body_ang_vel_w": [],
     }
+    if args_cli.kick_leg is not None:
+        log["kick_leg"] = np.array(args_cli.kick_leg)
     file_saved = False
     # --------------------------------------------------------------------------
 
@@ -371,37 +414,7 @@ def main():
             motion_file=motion_file,
             output_dir=output_dir,
             output_name=output_name,
-            joint_names=[
-                "left_hip_pitch_joint",
-                "left_hip_roll_joint",
-                "left_hip_yaw_joint",
-                "left_knee_joint",
-                "left_ankle_pitch_joint",
-                "left_ankle_roll_joint",
-                "right_hip_pitch_joint",
-                "right_hip_roll_joint",
-                "right_hip_yaw_joint",
-                "right_knee_joint",
-                "right_ankle_pitch_joint",
-                "right_ankle_roll_joint",
-                "waist_yaw_joint",
-                "waist_roll_joint",
-                "waist_pitch_joint",
-                "left_shoulder_pitch_joint",
-                "left_shoulder_roll_joint",
-                "left_shoulder_yaw_joint",
-                "left_elbow_joint",
-                "left_wrist_roll_joint",
-                "left_wrist_pitch_joint",
-                "left_wrist_yaw_joint",
-                "right_shoulder_pitch_joint",
-                "right_shoulder_roll_joint",
-                "right_shoulder_yaw_joint",
-                "right_elbow_joint",
-                "right_wrist_roll_joint",
-                "right_wrist_pitch_joint",
-                "right_wrist_yaw_joint",
-            ],
+            joint_names=JOINT_NAMES,
         )
 
 

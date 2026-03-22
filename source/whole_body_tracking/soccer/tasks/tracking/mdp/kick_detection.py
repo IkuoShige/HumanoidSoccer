@@ -156,7 +156,6 @@ class KickContactTracker:
         hit_sides = sides[closest_idx]
 
         expected = command.kick_leg[env_ids].to(torch.int8)
-        expected = expected.clamp(min=0)
 
         return ContactFootInfo(env_ids, selected_body_indices, hit_sides, expected)
 

@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
 
+POST_CONTACT_REWARD_WINDOW_STEPS = 20
+
+
 def _get_body_indexes(command: MotionCommand, body_names: list[str] | None) -> list[int]:
     return [i for i, name in enumerate(command.cfg.body_names) if (body_names is None) or (name in body_names)]
 
@@ -58,6 +61,19 @@ def _get_kick_tracker(command: MotionCommand) -> KickContactTracker:
     if tracker is None:
         raise RuntimeError("MotionCommand is missing kick_contact_tracker; ensure command setup is up to date.")
     return tracker
+
+
+def _expected_or_contact_leg(foot_info) -> torch.Tensor:
+    return torch.where(foot_info.expected >= 0, foot_info.expected, foot_info.sides)
+
+
+def _kick_leg_matches_or_is_unknown(foot_info) -> torch.Tensor:
+    return (foot_info.expected < 0) | (foot_info.sides == foot_info.expected)
+
+
+def _post_kick_mask(command: MotionCommand) -> torch.Tensor:
+    tracker = _get_kick_tracker(command)
+    return tracker.get_contact_awarded()
 
 
 def motion_global_anchor_position_error_exp(env: ManagerBasedRLEnv, command_name: str, std: float) -> torch.Tensor:
@@ -275,10 +291,9 @@ def target_point_contact(env: ManagerBasedRLEnv,
     if foot_cfg is not None:
         foot_info = tracker.resolve_contact_foot(command, foot_cfg, event.new_contact)
         if foot_info.env_ids.numel() > 0:
-            valid_expectation = foot_info.expected >= 0
-            correct = (foot_info.sides == foot_info.expected) & valid_expectation
-            reward_scale[foot_info.env_ids] = correct.to(reward_scale.dtype)
-            correct_mask[foot_info.env_ids] = correct
+            match_or_unknown = _kick_leg_matches_or_is_unknown(foot_info)
+            reward_scale[foot_info.env_ids] = match_or_unknown.to(reward_scale.dtype)
+            correct_mask[foot_info.env_ids] = match_or_unknown
 
     tracker.record_expected_success(event.new_contact, correct_mask)
     # print("contact", event.new_contact.to(reward.dtype) * reward_scale)
@@ -316,7 +331,7 @@ def sideways_kick(
     vel_local = quat_apply(quat_inv(foot_quat_w), foot_vel_w)
     vel_norm = torch.norm(vel_local, dim=-1)
 
-    expected_leg = foot_info.expected.to(device=env.device, dtype=torch.int8)
+    expected_leg = _expected_or_contact_leg(foot_info).to(device=env.device, dtype=torch.int8)
     desired_sign = torch.zeros(expected_leg.shape, device=env.device, dtype=torch.float32)
     desired_sign = torch.where(expected_leg == 0, torch.full_like(desired_sign, -1.0), desired_sign)
     desired_sign = torch.where(expected_leg == 1, torch.full_like(desired_sign, 1.0), desired_sign)
@@ -328,8 +343,7 @@ def sideways_kick(
     reward[foot_info.env_ids] = alignment.to(reward.dtype)
 
     # Reward only when expected leg is valid and contact leg matches expectation.
-    valid_expectation = expected_leg >= 0
-    correct_foot = (foot_info.sides == foot_info.expected) & valid_expectation
+    correct_foot = _kick_leg_matches_or_is_unknown(foot_info)
     wrong_mask = ~correct_foot
     if torch.any(wrong_mask):
         reward[foot_info.env_ids[wrong_mask]] = 0.0
@@ -393,12 +407,11 @@ def ball_velocity_direction_alignment(
     if torch.any(event.new_contact) and foot_cfg is not None:
         foot_info = tracker.resolve_contact_foot(command, foot_cfg, event.new_contact)
         if foot_info.env_ids.numel() > 0:
-            valid_expectation = foot_info.expected >= 0
-            correct_foot = (foot_info.sides == foot_info.expected) & valid_expectation
+            correct_foot = _kick_leg_matches_or_is_unknown(foot_info)
             # Open the window only for correct-foot contacts.
             correct_env_ids = foot_info.env_ids[correct_foot]
             if correct_env_ids.numel() > 0:
-                timer[correct_env_ids] = 5
+                timer[correct_env_ids] = POST_CONTACT_REWARD_WINDOW_STEPS
 
     # Validate speeds in active_mask to avoid division by zero.
     speed_valid = (vel_xy_norm.squeeze(-1) > 1e-6) & (dir_norm.squeeze(-1) > 1e-6)
@@ -445,12 +458,11 @@ def ball_speed_reward(env: ManagerBasedRLEnv, command_name: str, std: float, vel
     if torch.any(event.new_contact) and foot_cfg is not None:
         foot_info = tracker.resolve_contact_foot(command, foot_cfg, event.new_contact)
         if foot_info.env_ids.numel() > 0:
-            valid_expectation = foot_info.expected >= 0
-            correct_foot = (foot_info.sides == foot_info.expected) & valid_expectation
+            correct_foot = _kick_leg_matches_or_is_unknown(foot_info)
             # Open the window only for correct-foot contacts.
             correct_env_ids = foot_info.env_ids[correct_foot]
             if correct_env_ids.numel() > 0:
-                timer[correct_env_ids] = 5
+                timer[correct_env_ids] = POST_CONTACT_REWARD_WINDOW_STEPS
 
     # Validate speed in active_mask to avoid division by zero.
     speed_valid = speed_xy > 1e-6
@@ -493,7 +505,7 @@ def ball_z_speed_penalty_reward(env: ManagerBasedRLEnv, command_name: str, std: 
         prev_valid = prev_valid.to(device=env.device, dtype=torch.bool)
 
     rising_mask = valid_mask & (~prev_valid)
-    timer[rising_mask] = 5
+    timer[rising_mask] = POST_CONTACT_REWARD_WINDOW_STEPS
     active_mask = timer > 0
 
     reward = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
@@ -510,12 +522,41 @@ def ball_z_speed_penalty_reward(env: ManagerBasedRLEnv, command_name: str, std: 
 
 
 def pelvis_orientation(env: ManagerBasedRLEnv, command_name: str = "motion") -> torch.Tensor:
-    """Penalize pelvis pitch/roll tilt to keep the robot upright."""
+    """Penalize reference-body pitch/roll tilt to keep the robot upright."""
     command: MotionCommand = env.command_manager.get_term(command_name)
     robot = command.robot
     gravity_vec_w = robot.data.GRAVITY_VEC_W
     
-    # Project gravity vector to pelvis local frame.
-    pelvis_proj_gravity = quat_apply_inverse(command.robot_pelvis_quat_w, gravity_vec_w)
-    # print("pelvis_proj_gravity:", gravity_vec_w, pelvis_proj_gravity)
-    return torch.sum(torch.square(pelvis_proj_gravity[:, :2]), dim=1)
+    reference_proj_gravity = quat_apply_inverse(command.robot_reference_quat_w, gravity_vec_w)
+    return torch.sum(torch.square(reference_proj_gravity[:, :2]), dim=1)
+
+
+def post_kick_anchor_height_stability(
+    env: ManagerBasedRLEnv,
+    command_name: str = "motion",
+    std: float = 0.10,
+) -> torch.Tensor:
+    """Reward recovering the reference trunk height after first kick contact."""
+    command: MotionCommand = env.command_manager.get_term(command_name)
+    active_mask = _post_kick_mask(command)
+
+    height_error = command.robot_anchor_pos_w[:, 2] - command.anchor_pos_w[:, 2]
+    reward = torch.exp(-(height_error ** 2) / (std ** 2))
+    return torch.where(active_mask, reward, torch.zeros_like(reward))
+
+
+def post_kick_reference_upright_stability(
+    env: ManagerBasedRLEnv,
+    command_name: str = "motion",
+    std: float = 0.30,
+) -> torch.Tensor:
+    """Reward staying upright after the kick instead of collapsing through the trunk."""
+    command: MotionCommand = env.command_manager.get_term(command_name)
+    active_mask = _post_kick_mask(command)
+
+    robot = command.robot
+    gravity_vec_w = robot.data.GRAVITY_VEC_W
+    reference_proj_gravity = quat_apply_inverse(command.robot_reference_quat_w, gravity_vec_w)
+    tilt_error = torch.sum(torch.square(reference_proj_gravity[:, :2]), dim=1)
+    reward = torch.exp(-tilt_error / (std ** 2))
+    return torch.where(active_mask, reward, torch.zeros_like(reward))

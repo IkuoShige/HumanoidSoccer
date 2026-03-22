@@ -111,9 +111,8 @@ def get_target_point_world(env: ManagerBasedEnv, command_name: str = "motion") -
 def get_target_point_base(env: ManagerBasedEnv, command_name: str = "motion") -> torch.Tensor:
     command = _get_motion_command(env, command_name)
     target_world = get_target_point_world(env, command_name)
-    # delta = target_world - command.robot_anchor_pos_w
-    delta = target_world - command.robot_pelvis_pos_w
-    return quat_apply(quat_inv(command.robot_pelvis_quat_w), delta)
+    delta = target_world - command.robot_reference_pos_w
+    return quat_apply(quat_inv(command.robot_reference_quat_w), delta)
 
 
 def _positional_encoding(vec: torch.Tensor, num_freqs: int = 6) -> torch.Tensor:
@@ -185,7 +184,7 @@ def blind_zone_target_point_pos(env: ManagerBasedEnv, command_name: str = "motio
     
     # Compute robot-target (x, y) distance in world coordinates.
     target_world = get_target_point_world(env, command_name)
-    robot_pos = command.robot_pelvis_pos_w
+    robot_pos = command.robot_reference_pos_w
     # Horizontal distance only.
     distance_xy = torch.norm(target_world[:, :2] - robot_pos[:, :2], dim=-1)
     
@@ -221,9 +220,8 @@ def target_destination_pos_local(env: ManagerBasedEnv, command_name: str = "moti
     else:
         target_world = command.target_destination_pos
 
-    delta = target_world - command.robot_pelvis_pos_w
-    # print("position:", quat_apply(quat_inv(command.robot_pelvis_quat_w), delta))
-    return quat_apply(quat_inv(command.robot_pelvis_quat_w), delta)
+    delta = target_world - command.robot_reference_pos_w
+    return quat_apply(quat_inv(command.robot_reference_quat_w), delta)
 
 
 def target_destination_pos_local_first_frame(env: ManagerBasedEnv, command_name: str = "motion") -> torch.Tensor:
